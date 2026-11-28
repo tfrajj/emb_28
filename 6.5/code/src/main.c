@@ -6,8 +6,8 @@
 #include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
-#include "esp_timer.h"
 #include "esp_log.h"
+#include "helper.h"
 
 static const char *TAG = "CONVEYOR";
 
@@ -20,8 +20,8 @@ static const char *TAG = "CONVEYOR";
 #define LDR_ADC_UNIT ADC_UNIT_1
 #define LDR_ADC_CHANNEL ADC_CHANNEL_3
 
-// Debounce delay for button presses.
-#define DEBOUNCE_DELAY_US 50000
+#define DEBOUNCE_MS      UINT32_C(30)   // скільки «відпущено» має триматися стабільно
+#define DEBOUNCE_POLL_MS UINT32_C(10)   // = 1 тік при CONFIG_FREERTOS_HZ = 100
 
 // Global part counter variable (Updated by ISR, read by task 1).
 volatile uint32_t g_part_count = 0;
@@ -44,22 +44,32 @@ SemaphoreHandle_t g_emergency_semaphore = NULL;
 // ADC descriptor.
 adc_oneshot_unit_handle_t g_adc_handle = NULL;
 
+static TaskHandle_t s_count_rearm_task = NULL;
 
 // ISR for parts counting (Button 1).
 static void IRAM_ATTR btn_count_isr_handler(void *arg) {
-    static int64_t last_press_time = 0;
-    int64_t now = esp_timer_get_time();
+    BaseType_t woken = pdFALSE;
+    gpio_intr_disable(PIN_BTN_COUNT); // Disable further interrupts for this button.
 
-    // Debounce.
-    if ((now - last_press_time) > DEBOUNCE_DELAY_US) {
-        last_press_time = now;
+    portENTER_CRITICAL_ISR(&g_spinlock);
+    if (!g_system_halted) {
+        g_part_count++;
+    }
+    portEXIT_CRITICAL_ISR(&g_spinlock);
 
-        // Increment part count.
-        portENTER_CRITICAL_ISR(&g_spinlock);
-        if (!g_system_halted) {
-            g_part_count++;
+    vTaskNotifyGiveFromISR(s_count_rearm_task, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+
+static void task_count_rearm(void *arg) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        uint32_t stable_ms = 0;
+        while (stable_ms < DEBOUNCE_MS) {
+            vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_POLL_MS));
+            stable_ms = (gpio_get_level(PIN_BTN_COUNT) == 1) ? stable_ms + DEBOUNCE_POLL_MS : 0;
         }
-        portEXIT_CRITICAL_ISR(&g_spinlock);
+        gpio_intr_enable(PIN_BTN_COUNT);
     }
 }
 
@@ -222,6 +232,15 @@ void app_main(void) {
         ESP_LOGE(TAG, "Failed to create synchronization primitives. Exiting...");
         return;
     }
+
+    check_task_created(xTaskCreate(
+        task_count_rearm,
+        "CountRearm",
+        2048,
+        NULL,
+        6,
+        &s_count_rearm_task
+        ));
 
     init_hardware();
 
