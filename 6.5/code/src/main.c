@@ -23,6 +23,15 @@ static const char *TAG = "CONVEYOR";
 #define DEBOUNCE_MS      UINT32_C(30)   // скільки «відпущено» має триматися стабільно
 #define DEBOUNCE_POLL_MS UINT32_C(10)   // = 1 тік при CONFIG_FREERTOS_HZ = 100
 
+typedef struct {
+    uint32_t parts;
+    uint32_t speed_ppm;
+    int      core_speed;
+    int      adc_raw;
+    int      core_adc;
+    bool     halted;
+} report_t;
+
 // Global part counter variable (Updated by ISR, read by task 1).
 volatile uint32_t g_part_count = 0;
 
@@ -35,7 +44,7 @@ volatile bool g_system_halted = false;
 // System report shared buffer (General for task 1, task 2, task 3).
 char g_report_buffer[256] = "System initializing...";
 
-// Mutex to protect g_report_buffer access.
+// Mutex to protect s_report access.
 SemaphoreHandle_t g_report_mutex = NULL;
 
 // Binary semaphore to wake up task 3 when emergency stop is triggered.
@@ -45,6 +54,8 @@ SemaphoreHandle_t g_emergency_semaphore = NULL;
 adc_oneshot_unit_handle_t g_adc_handle = NULL;
 
 static TaskHandle_t s_count_rearm_task = NULL;
+
+static report_t s_report;
 
 // ISR for parts counting (Button 1).
 static void IRAM_ATTR btn_count_isr_handler(void *arg) {
@@ -111,16 +122,9 @@ void task_conveyor_speed(void *pvParameters) {
         prev_count = current_count;
 
         if (xSemaphoreTake(g_report_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (!g_system_halted) {
-                snprintf(
-                    g_report_buffer,
-                    sizeof(g_report_buffer),
-                    "[Core %d] Parts: %lu | Speed: %lu parts/min",
-                    xPortGetCoreID(),
-                    (unsigned long) current_count,
-                    (unsigned long) speed_per_minute
-                );
-            }
+            s_report.parts      = current_count;
+            s_report.speed_ppm  = speed_per_minute;
+            s_report.core_speed = xPortGetCoreID();
 
             xSemaphoreGive(g_report_mutex);
         }
@@ -141,22 +145,24 @@ void task_adc_sensor(void *pvParameters) {
         int adc_raw = 0;
         adc_oneshot_read(g_adc_handle, LDR_ADC_CHANNEL, &adc_raw);
 
-        if (xSemaphoreTake(g_report_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (!g_system_halted) {
-                size_t len = strlen(g_report_buffer);
-                snprintf(
-                    g_report_buffer + len,
-                    sizeof(g_report_buffer) - len,
-                    " || [Core %d] ADC Raw: %d",
-                    xPortGetCoreID(),
-                    adc_raw
-                );
+        if (xSemaphoreTake(g_report_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            continue;
+        }
 
-                // Log the updated report buffer.
-                ESP_LOGI(TAG, "%s", g_report_buffer);
-            }
+        s_report.adc_raw  = adc_raw;
+        s_report.core_adc = xPortGetCoreID();
 
-            xSemaphoreGive(g_report_mutex);
+        const report_t snap = s_report;   // Copy under the mutex, format/log outside of it.
+
+        xSemaphoreGive(g_report_mutex);
+
+        if (!snap.halted) {
+            ESP_LOGI(TAG, "[Core %d] Parts: %lu | Speed: %lu parts/min || [Core %d] ADC Raw: %d",
+                 snap.core_speed,
+                 (unsigned long) snap.parts,
+                 (unsigned long) snap.speed_ppm,
+                 snap.core_adc,
+                 snap.adc_raw);
         }
     }
 }
@@ -172,12 +178,13 @@ void task_emergency_halt(void *pvParameters) {
             g_system_halted = true;
             portEXIT_CRITICAL(&g_spinlock);
 
-            // Update the report buffer with emergency stop message.
+            // Mark the report as halted.
             if (xSemaphoreTake(g_report_mutex, portMAX_DELAY) == pdTRUE) {
-                snprintf(g_report_buffer, sizeof(g_report_buffer), "SYSTEM HALTED!");
-                ESP_LOGE(TAG, "=== !!! %s (Triggered on Core %d) !!! ===", g_report_buffer, xPortGetCoreID());
+                s_report.halted = true;
                 xSemaphoreGive(g_report_mutex);
             }
+
+            ESP_LOGE(TAG, "=== !!! SYSTEM HALTED! (Triggered on Core %d) !!! ===", xPortGetCoreID());
         }
     }
 }
