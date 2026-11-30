@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -238,8 +239,8 @@ void app_main(void) {
     g_emergency_semaphore = xSemaphoreCreateBinary();
 
     if (g_report_mutex == NULL || g_emergency_semaphore == NULL) {
-        ESP_LOGE(TAG, "Failed to create synchronization primitives. Exiting...");
-        return;
+        ESP_LOGE(TAG, "Failed to create synchronization primitives. Restarting...");
+        abort();
     }
 
     // Task 1: Core 1, Priority 6 - Debounce re-arm.
