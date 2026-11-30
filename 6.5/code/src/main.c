@@ -1,5 +1,4 @@
 #include <stdio.h>
-#include <string.h>
 #include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -34,33 +33,30 @@ typedef struct {
     int      core_speed;
     int      adc_raw;
     int      core_adc;
-    bool     halted;
 } report_t;
 
-// Global part counter variable (Updated by count ISR, read by task 1).
+// Global part counter variable (Updated by count ISR, read by task 2).
 static volatile uint32_t g_part_count = 0;
 
 // Spinlock for synchronizing access to g_part_count and for core stop flag.
 static portMUX_TYPE g_spinlock = portMUX_INITIALIZER_UNLOCKED;
 
-// Conveyor emergency stop flag (Set by E-stop ISR, read by count ISR and tasks 1, 2).
+// Conveyor emergency stop flag (Set by E-stop ISR, read by count ISR and tasks 2, 3).
 static volatile bool g_system_halted = false;
 
-// System report shared buffer (General for task 1, task 2, task 3).
-char g_report_buffer[256] = "System initializing...";
+// System report shared data (each task updates only its own fields).
+static report_t s_report;
 
 // Mutex to protect s_report access.
 static SemaphoreHandle_t g_report_mutex = NULL;
 
-// Binary semaphore to wake up task 3 when emergency stop is triggered.
+// Binary semaphore to wake up task 4 when emergency stop is triggered.
 static SemaphoreHandle_t g_emergency_semaphore = NULL;
 
 // ADC descriptor.
 static adc_oneshot_unit_handle_t g_adc_handle = NULL;
 
 static TaskHandle_t s_count_rearm_task = NULL;
-
-static report_t s_report;
 
 // ISR for parts counting (Button 1).
 static void IRAM_ATTR btn_count_isr_handler(void *arg) {
@@ -102,7 +98,7 @@ static void IRAM_ATTR btn_stop_isr_handler(void *arg) {
     // Latch: halt is permanent, ignore contact bounce and repeated presses.
     gpio_intr_disable(PIN_BTN_STOP);
 
-    // Wake up task 3 for the non-critical part (LED, logging, report).
+    // Wake up task 4 for the non-critical part (LED, logging, report).
     xSemaphoreGiveFromISR(g_emergency_semaphore, &woken);
     portYIELD_FROM_ISR(woken);
 }
@@ -110,10 +106,11 @@ static void IRAM_ATTR btn_stop_isr_handler(void *arg) {
 // Task 2: Conveyor speed monitoring and reporting.
 static void task_conveyor_speed(void *pvParameters) {
     uint32_t prev_count = 0;
+    TickType_t last_wake = xTaskGetTickCount();
 
     while (1) {
-        // Simulate conveyor speed control logic.
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        // Fixed 1 s period without drift (required for a correct speed calculation).
+        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000));
 
         // Check if the system is halted.
         if (g_system_halted) {
@@ -144,9 +141,10 @@ static void task_conveyor_speed(void *pvParameters) {
 // Task 3: ADC sensor reading and reporting.
 static void task_adc_sensor(void *pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(500)); // Initial delay to allow system stabilization.
+    TickType_t last_wake = xTaskGetTickCount();
 
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000));
 
         if (g_system_halted) {
             continue;
@@ -171,7 +169,7 @@ static void task_adc_sensor(void *pvParameters) {
 
         xSemaphoreGive(g_report_mutex);
 
-        if (!snap.halted) {
+        if (!g_system_halted) {
             ESP_LOGI(TAG, "[Core %d] Parts: %lu | Speed: %lu parts/min || [Core %d] ADC Raw: %d",
                  snap.core_speed,
                  (unsigned long) snap.parts,
@@ -182,19 +180,12 @@ static void task_adc_sensor(void *pvParameters) {
     }
 }
 
-// // Task 4: Emergency stop handling.
+// Task 4: Emergency stop handling.
 static void task_emergency_halt(void *pvParameters) {
     while (1) {
-        // Sleep (0%  CPU) until the emergency semaphore is given by the ISR.
+        // Sleep (0% CPU) until the emergency semaphore is given by the ISR.
         if (xSemaphoreTake(g_emergency_semaphore, portMAX_DELAY) == pdTRUE) {
             gpio_set_level(PIN_LED_ALARM, 1); // Turn on the alarm LED.
-
-            // Mark the report as halted.
-            if (xSemaphoreTake(g_report_mutex, portMAX_DELAY) == pdTRUE) {
-                s_report.halted = true;
-                xSemaphoreGive(g_report_mutex);
-            }
-
             ESP_LOGE(TAG, "=== !!! SYSTEM HALTED! (Triggered on Core %d) !!! ===", xPortGetCoreID());
         }
     }
