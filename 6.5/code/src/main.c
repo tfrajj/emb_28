@@ -12,9 +12,13 @@
 
 static const char *TAG = "CONVEYOR";
 
+#if CONFIG_FREERTOS_UNICORE
+#error "This firmware requires a dual-core chip (tasks are pinned to core 1)."
+#endif
+
 // Core definitions (assuming dual-core ESP32).
-static const BaseType_t cpu_pro = 0;
-static const BaseType_t cpu_app = 1;
+#define CPU_PRO 0
+#define CPU_APP 1
 
 // Pin definitions.
 #define PIN_BTN_COUNT GPIO_NUM_15 // Button 1: Optical sensor imitation.
@@ -25,8 +29,13 @@ static const BaseType_t cpu_app = 1;
 #define LDR_ADC_UNIT ADC_UNIT_1
 #define LDR_ADC_CHANNEL ADC_CHANNEL_3
 
-#define DEBOUNCE_MS      UINT32_C(30)   // скільки «відпущено» має триматися стабільно
-#define DEBOUNCE_POLL_MS UINT32_C(10)   // = 1 тік при CONFIG_FREERTOS_HZ = 100
+#define DEBOUNCE_MS      UINT32_C(30)   // How long the "released" state should remain stable.
+#define DEBOUNCE_POLL_MS UINT32_C(10)   // = 1 tick when CONFIG_FREERTOS_HZ = 100.
+
+// Check MCU parameters.
+_Static_assert(
+    pdMS_TO_TICKS(DEBOUNCE_POLL_MS) > 0,
+    "DEBOUNCE_POLL_MS is shorter than one FreeRTOS tick: vTaskDelay(0) would busy-loop");
 
 typedef struct {
     uint32_t parts;
