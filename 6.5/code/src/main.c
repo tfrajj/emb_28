@@ -240,7 +240,7 @@ void app_main(void) {
         return;
     }
 
-    check_task_created(xTaskCreate(
+    assert_task_created(xTaskCreate(
         task_count_rearm,
         "CountRearm",
         2048,
@@ -252,13 +252,34 @@ void app_main(void) {
     init_hardware();
 
     // Task 1: Core 0, Priority 5 - Conveyor speed monitoring and reporting.
-    xTaskCreatePinnedToCore(task_conveyor_speed, "ConveyorTask", 4096, NULL, 5, NULL, 0);
+    assert_task_created(xTaskCreatePinnedToCore(
+        task_conveyor_speed,
+        "ConveyorTask",
+        4096,
+        NULL,
+        5,
+        NULL,
+        0));
 
     // Task 2: Core 1, Priority 5 - ADC sensor reading and reporting.
-    xTaskCreatePinnedToCore(task_adc_sensor, "AdcTask", 4096, NULL, 5, NULL, 1);
+    assert_task_created(xTaskCreatePinnedToCore(
+        task_adc_sensor,
+        "AdcTask",
+        4096,
+        NULL,
+        5,
+        NULL,
+        1));
 
     // Task 3: Core 1, Priority 10 - Emergency stop handling.
-    xTaskCreatePinnedToCore(task_emergency_halt, "EmergencyTask", 4096, NULL, 10, NULL, tskNO_AFFINITY);
+    assert_task_created(xTaskCreatePinnedToCore(
+        task_emergency_halt,
+        "EmergencyTask",
+        4096,
+        NULL,
+        10,
+        NULL,
+        tskNO_AFFINITY));
 
     ESP_LOGI(TAG, "Conveyor system started! Press BTN1 to count parts, BTN2 for Emergency Stop.");
 }
