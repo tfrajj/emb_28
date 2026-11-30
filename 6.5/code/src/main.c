@@ -292,7 +292,7 @@ void app_main(void) {
         NULL,
         5,
         NULL,
-        CPU_APP);
+        CPU_APP));
 
     // Task 4: Any core, Priority 10 - Emergency stop handling.
     assert_task_created(xTaskCreatePinnedToCore(
