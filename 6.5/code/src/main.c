@@ -11,6 +11,10 @@
 
 static const char *TAG = "CONVEYOR";
 
+// Core definitions (assuming dual-core ESP32).
+static const BaseType_t cpu_pro = 0;
+static const BaseType_t cpu_app = 1;
+
 // Pin definitions.
 #define PIN_BTN_COUNT GPIO_NUM_15 // Button 1: Optical sensor immitation.
 #define PIN_BTN_STOP  GPIO_NUM_16 // Button 2: Emergency stop button.
@@ -86,15 +90,19 @@ static void task_count_rearm(void *arg) {
 
 // ISR for emergency stop (Button 2).
 static void IRAM_ATTR btn_stop_isr_handler(void *arg) {
-   BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    BaseType_t woken = pdFALSE;
 
-    // Free up the semaphore to wake up task 3 for emergency stop handling.
-    xSemaphoreGiveFromISR(g_emergency_semaphore, &xHigherPriorityTaskWoken);
+    // Halt immediately in the ISR: no more parts are counted from this moment.
+    portENTER_CRITICAL_ISR(&g_spinlock);
+    g_system_halted = true;
+    portEXIT_CRITICAL_ISR(&g_spinlock);
 
-    // Switch context to task 3 if it has a higher priority than the current task.
-    if (xHigherPriorityTaskWoken == pdTRUE) {
-        portYIELD_FROM_ISR();
-    }
+    // Latch: halt is permanent, ignore contact bounce and repeated presses.
+    gpio_intr_disable(PIN_BTN_STOP);
+
+    // Wake up task 3 for the non-critical part (LED, logging, report).
+    xSemaphoreGiveFromISR(g_emergency_semaphore, &woken);
+    portYIELD_FROM_ISR(woken);
 }
 
 // Task 1: Conveyor speed monitoring and reporting.
@@ -173,11 +181,6 @@ void task_emergency_halt(void *pvParameters) {
         if (xSemaphoreTake(g_emergency_semaphore, portMAX_DELAY) == pdTRUE) {
             gpio_set_level(PIN_LED_ALARM, 1); // Turn on the alarm LED.
 
-            // Set the system halted flag.
-            portENTER_CRITICAL(&g_spinlock);
-            g_system_halted = true;
-            portEXIT_CRITICAL(&g_spinlock);
-
             // Mark the report as halted.
             if (xSemaphoreTake(g_report_mutex, portMAX_DELAY) == pdTRUE) {
                 s_report.halted = true;
@@ -240,13 +243,14 @@ void app_main(void) {
         return;
     }
 
-    assert_task_created(xTaskCreate(
+    assert_task_created(xTaskCreatePinnedToCore(
         task_count_rearm,
         "CountRearm",
         2048,
         NULL,
         6,
-        &s_count_rearm_task
+        &s_count_rearm_task,
+        cpu_app
         ));
 
     init_hardware();
@@ -259,7 +263,7 @@ void app_main(void) {
         NULL,
         5,
         NULL,
-        0));
+        cpu_pro));
 
     // Task 2: Core 1, Priority 5 - ADC sensor reading and reporting.
     assert_task_created(xTaskCreatePinnedToCore(
@@ -269,7 +273,7 @@ void app_main(void) {
         NULL,
         5,
         NULL,
-        1));
+        cpu_app));
 
     // Task 3: Core 1, Priority 10 - Emergency stop handling.
     assert_task_created(xTaskCreatePinnedToCore(
