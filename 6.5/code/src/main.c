@@ -264,6 +264,15 @@ void app_main(void) {
 
     init_hardware();
 
+    // E-stop is edge-triggered: if it is already pressed at boot, no edge will ever come.
+    if (gpio_get_level(PIN_BTN_STOP) == 0) {
+        portENTER_CRITICAL(&g_spinlock);
+        g_system_halted = true;
+        portEXIT_CRITICAL(&g_spinlock);
+        gpio_intr_disable(PIN_BTN_STOP);
+        xSemaphoreGive(g_emergency_semaphore);   // Task 4 will turn on the LED and log.
+    }
+
     // Task 2: Core 0, Priority 5 - Conveyor speed monitoring and reporting.
     assert_task_created(xTaskCreatePinnedToCore(
         task_conveyor_speed,
