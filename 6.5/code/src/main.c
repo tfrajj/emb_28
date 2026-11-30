@@ -260,7 +260,7 @@ void app_main(void) {
         NULL,
         6,
         &s_count_rearm_task,
-        cpu_app
+        CPU_APP
         ));
 
     init_hardware();
@@ -282,7 +282,7 @@ void app_main(void) {
         NULL,
         5,
         NULL,
-        cpu_pro));
+        CPU_PRO));
 
     // Task 3: Core 1, Priority 5 - ADC sensor reading and reporting.
     assert_task_created(xTaskCreatePinnedToCore(
@@ -292,7 +292,7 @@ void app_main(void) {
         NULL,
         5,
         NULL,
-        cpu_app));
+        CPU_APP);
 
     // Task 4: Any core, Priority 10 - Emergency stop handling.
     assert_task_created(xTaskCreatePinnedToCore(
