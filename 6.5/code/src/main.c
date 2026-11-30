@@ -7,6 +7,7 @@
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
+#include "esp_err.h"
 #include "helper.h"
 
 static const char *TAG = "CONVEYOR";
@@ -16,11 +17,11 @@ static const BaseType_t cpu_pro = 0;
 static const BaseType_t cpu_app = 1;
 
 // Pin definitions.
-#define PIN_BTN_COUNT GPIO_NUM_15 // Button 1: Optical sensor immitation.
+#define PIN_BTN_COUNT GPIO_NUM_15 // Button 1: Optical sensor imitation.
 #define PIN_BTN_STOP  GPIO_NUM_16 // Button 2: Emergency stop button.
 #define PIN_LED_ALARM GPIO_NUM_10 // LED: Alarm indicator.
 
-// LDR as random number generator.
+// LDR (photoresistor) as an analog light sensor.
 #define LDR_ADC_UNIT ADC_UNIT_1
 #define LDR_ADC_CHANNEL ADC_CHANNEL_3
 
@@ -36,26 +37,26 @@ typedef struct {
     bool     halted;
 } report_t;
 
-// Global part counter variable (Updated by ISR, read by task 1).
-volatile uint32_t g_part_count = 0;
+// Global part counter variable (Updated by count ISR, read by task 1).
+static volatile uint32_t g_part_count = 0;
 
 // Spinlock for synchronizing access to g_part_count and for core stop flag.
 static portMUX_TYPE g_spinlock = portMUX_INITIALIZER_UNLOCKED;
 
-// Conveyor emergency stop flag (Updated by ISR, read by task 1).
-volatile bool g_system_halted = false;
+// Conveyor emergency stop flag (Set by E-stop ISR, read by count ISR and tasks 1, 2).
+static volatile bool g_system_halted = false;
 
 // System report shared buffer (General for task 1, task 2, task 3).
 char g_report_buffer[256] = "System initializing...";
 
 // Mutex to protect s_report access.
-SemaphoreHandle_t g_report_mutex = NULL;
+static SemaphoreHandle_t g_report_mutex = NULL;
 
 // Binary semaphore to wake up task 3 when emergency stop is triggered.
-SemaphoreHandle_t g_emergency_semaphore = NULL;
+static SemaphoreHandle_t g_emergency_semaphore = NULL;
 
 // ADC descriptor.
-adc_oneshot_unit_handle_t g_adc_handle = NULL;
+static adc_oneshot_unit_handle_t g_adc_handle = NULL;
 
 static TaskHandle_t s_count_rearm_task = NULL;
 
@@ -76,6 +77,7 @@ static void IRAM_ATTR btn_count_isr_handler(void *arg) {
     portYIELD_FROM_ISR(woken);
 }
 
+// Task 1: re-arm interrupt after debounce of a button.
 static void task_count_rearm(void *arg) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -105,8 +107,8 @@ static void IRAM_ATTR btn_stop_isr_handler(void *arg) {
     portYIELD_FROM_ISR(woken);
 }
 
-// Task 1: Conveyor speed monitoring and reporting.
-void task_conveyor_speed(void *pvParameters) {
+// Task 2: Conveyor speed monitoring and reporting.
+static void task_conveyor_speed(void *pvParameters) {
     uint32_t prev_count = 0;
 
     while (1) {
@@ -139,8 +141,8 @@ void task_conveyor_speed(void *pvParameters) {
     }
 }
 
-// Task 2: ADC sensor reading and reporting.
-void task_adc_sensor(void *pvParameters) {
+// Task 3: ADC sensor reading and reporting.
+static void task_adc_sensor(void *pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(500)); // Initial delay to allow system stabilization.
 
     while (1) {
@@ -151,7 +153,12 @@ void task_adc_sensor(void *pvParameters) {
         }
 
         int adc_raw = 0;
-        adc_oneshot_read(g_adc_handle, LDR_ADC_CHANNEL, &adc_raw);
+
+        esp_err_t err = adc_oneshot_read(g_adc_handle, LDR_ADC_CHANNEL, &adc_raw);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "ADC read failed: %s", esp_err_to_name(err));
+            continue;
+        }
 
         if (xSemaphoreTake(g_report_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
             continue;
@@ -175,7 +182,8 @@ void task_adc_sensor(void *pvParameters) {
     }
 }
 
-void task_emergency_halt(void *pvParameters) {
+// // Task 4: Emergency stop handling.
+static void task_emergency_halt(void *pvParameters) {
     while (1) {
         // Sleep (0%  CPU) until the emergency semaphore is given by the ISR.
         if (xSemaphoreTake(g_emergency_semaphore, portMAX_DELAY) == pdTRUE) {
@@ -201,8 +209,8 @@ static void init_hardware(void) {
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE
     };
-    gpio_config(&led_config);
-    gpio_set_level(PIN_LED_ALARM, 0); // Ensure LED is off initially.
+    ESP_ERROR_CHECK(gpio_config(&led_config));
+    ESP_ERROR_CHECK(gpio_set_level(PIN_LED_ALARM, 0)); // Ensure LED is off initially.
 
     // Initialize buttons.
     gpio_config_t btn_config = {
@@ -212,29 +220,29 @@ static void init_hardware(void) {
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_NEGEDGE
     };
-    gpio_config(&btn_config);
+    ESP_ERROR_CHECK(gpio_config(&btn_config));
 
     // Install ISR service.
-    gpio_install_isr_service(0);
-    gpio_isr_handler_add(PIN_BTN_COUNT, btn_count_isr_handler, NULL);
-    gpio_isr_handler_add(PIN_BTN_STOP, btn_stop_isr_handler, NULL);
+    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN_COUNT, btn_count_isr_handler, NULL));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN_STOP, btn_stop_isr_handler, NULL));
 
     // ADC initialization.
     adc_oneshot_unit_init_cfg_t adc_config = {
         .unit_id = LDR_ADC_UNIT,
     };
-    adc_oneshot_new_unit(&adc_config, &g_adc_handle);
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&adc_config, &g_adc_handle));
 
     adc_oneshot_chan_cfg_t chan_config = {
         .bitwidth = ADC_BITWIDTH_DEFAULT, // 12-bit resolution (0 - 4095 range).
         .atten = ADC_ATTEN_DB_12,
     };
-    adc_oneshot_config_channel(g_adc_handle, LDR_ADC_CHANNEL, &chan_config);
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(g_adc_handle, LDR_ADC_CHANNEL, &chan_config));
 }
 
 
 void app_main(void) {
-    // Create primitives before interupts and tasks launch.
+    // Create primitives before interrupts and tasks launch.
     g_report_mutex = xSemaphoreCreateMutex();
     g_emergency_semaphore = xSemaphoreCreateBinary();
 
@@ -243,6 +251,7 @@ void app_main(void) {
         return;
     }
 
+    // Task 1: Core 1, Priority 6 - Debounce re-arm.
     assert_task_created(xTaskCreatePinnedToCore(
         task_count_rearm,
         "CountRearm",
@@ -255,7 +264,7 @@ void app_main(void) {
 
     init_hardware();
 
-    // Task 1: Core 0, Priority 5 - Conveyor speed monitoring and reporting.
+    // Task 2: Core 0, Priority 5 - Conveyor speed monitoring and reporting.
     assert_task_created(xTaskCreatePinnedToCore(
         task_conveyor_speed,
         "ConveyorTask",
@@ -265,7 +274,7 @@ void app_main(void) {
         NULL,
         cpu_pro));
 
-    // Task 2: Core 1, Priority 5 - ADC sensor reading and reporting.
+    // Task 3: Core 1, Priority 5 - ADC sensor reading and reporting.
     assert_task_created(xTaskCreatePinnedToCore(
         task_adc_sensor,
         "AdcTask",
@@ -275,7 +284,7 @@ void app_main(void) {
         NULL,
         cpu_app));
 
-    // Task 3: Core 1, Priority 10 - Emergency stop handling.
+    // Task 4: Any core, Priority 10 - Emergency stop handling.
     assert_task_created(xTaskCreatePinnedToCore(
         task_emergency_halt,
         "EmergencyTask",
