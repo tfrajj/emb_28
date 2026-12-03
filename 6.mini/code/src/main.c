@@ -1,5 +1,6 @@
 #include <inttypes.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,8 +20,8 @@
 #include "freertos/task.h"
 
 /* ============================================================================
- * Hardware Pin Assignments (ESP32-S3-DevKitC-1)
- * All inputs use RTC GPIOs (0..21) for Deep Sleep EXT1 wakeup support.
+ * Hardware Pin Assignments (ESP32-S3)
+ * All inputs and outputs below reside in RTC GPIO range (GPIO0..GPIO21).
  * ============================================================================ */
 #define PIN_REQ_A       GPIO_NUM_4
 #define PIN_REQ_B       GPIO_NUM_5
@@ -38,13 +39,13 @@
  * Timing Constants (ms)
  * ============================================================================ */
 #define DEBOUNCE_MS             20U
-#define FSM_ACTIVE_TICK_MS      10U
 #define UNLOCK_TIMEOUT_MS       10000U
 #define DECONTAM_DURATION_MS    5000U
 #define OPEN_WARN_TIMEOUT_MS    20000U
 #define EMERGENCY_HOLD_MS       2000U
 #define SERVICE_RESET_HOLD_MS   3000U
 #define SLEEP_INACTIVITY_MS     60000U
+#define SLEEP_LOG_FLUSH_MS      250U
 
 #define HEART_ON_MS             100U
 #define HEART_OFF_MS            900U
@@ -68,6 +69,7 @@
 #define RTC_STORE_MAGIC         0xB101AB42UL
 
 #define NOTIF_GPIO_EDGE         (1UL << 0)
+#define NOTIF_LOG_FLUSHED       (1UL << 1)
 
 /* ============================================================================
  * Types & State Definitions
@@ -98,8 +100,15 @@ typedef enum {
     PEND_B
 } pending_req_t;
 
+typedef struct {
+    pending_req_t items[2];
+    uint8_t len;
+} pending_queue_t;
+
 typedef enum {
     EVT_BOOT_COLD = 0,
+    EVT_BOOT_RESET,
+    EVT_RTC_CORRUPT,
     EVT_WAKE_REQ_A,
     EVT_WAKE_REQ_B,
     EVT_WAKE_DOOR_A,
@@ -126,16 +135,19 @@ typedef enum {
     EVT_EMERGENCY_OPEN,
     EVT_ALARM_RESET,
     EVT_RESET_REJECTED_OPEN,
-    EVT_SLEEP_ENTER
+    EVT_SLEEP_ENTER,
+    EVT_SLEEP_ABORT
 } event_type_t;
 
 typedef struct {
-    uint32_t timestamp_ms;
+    uint64_t timestamp_ms;
     uint8_t event_type;
+    uint8_t reserved[7];
 } log_entry_t;
 
 typedef struct {
     bool is_report;
+    bool wait_tx_flush;
     log_entry_t entry;
     fsm_state_t state_snapshot;
 } log_msg_t;
@@ -147,7 +159,8 @@ typedef struct {
     uint32_t sleeps_count;
     uint32_t head;
     uint32_t count;
-    uint32_t last_timestamp_ms;
+    uint64_t time_offset_ms;
+    uint64_t last_timestamp_ms;
     log_entry_t entries[LOG_RING_CAP];
     uint32_t crc32;
 } rtc_store_t;
@@ -160,6 +173,11 @@ typedef struct {
     uint64_t last_edge_ms;
 } input_debounce_t;
 
+typedef struct {
+    fsm_state_t initial_state;
+    pending_req_t initial_pending;
+} boot_context_t;
+
 /* ============================================================================
  * Static Buffers & Handles (Zero Dynamic Allocation After Startup)
  * ============================================================================ */
@@ -171,7 +189,7 @@ static TaskHandle_t s_heart_handle = NULL;
 
 static StaticTask_t s_fsm_tcb;
 static StackType_t s_fsm_stack[FSM_STACK_BYTES / sizeof(StackType_t)];
-static TaskHandle_t s_fsm_handle = NULL;
+static TaskHandle_t volatile s_fsm_handle = NULL;
 
 static StaticTask_t s_log_tcb;
 static StackType_t s_log_stack[LOG_STACK_BYTES / sizeof(StackType_t)];
@@ -184,6 +202,8 @@ static QueueHandle_t s_log_queue = NULL;
 static portMUX_TYPE s_rtc_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static char s_stdout_buf[256];
+
+static boot_context_t s_boot_ctx;
 
 static const gpio_num_t s_input_pins[IN_COUNT] = {
     PIN_REQ_A,
@@ -202,7 +222,7 @@ static const gpio_num_t s_output_pins[5] = {
 };
 
 /* ============================================================================
- * Helpers: Names, Monotonic Time, RTC Integrity
+ * Helpers: Names, Pending Queue, Monotonic Time, RTC Integrity
  * ============================================================================ */
 static const char *state_name(fsm_state_t st)
 {
@@ -223,6 +243,8 @@ static const char *event_name(event_type_t evt)
 {
     switch (evt) {
     case EVT_BOOT_COLD:           return "BOOT_COLD";
+    case EVT_BOOT_RESET:          return "BOOT_RESET";
+    case EVT_RTC_CORRUPT:         return "RTC_STORE_REINIT";
     case EVT_WAKE_REQ_A:          return "WAKE_BY_REQ_A";
     case EVT_WAKE_REQ_B:          return "WAKE_BY_REQ_B";
     case EVT_WAKE_DOOR_A:         return "WAKE_BY_DOOR_A";
@@ -250,8 +272,48 @@ static const char *event_name(event_type_t evt)
     case EVT_ALARM_RESET:         return "SERVICE_RESET_NORMAL";
     case EVT_RESET_REJECTED_OPEN: return "RESET_REJECTED_DOOR_OPEN";
     case EVT_SLEEP_ENTER:         return "DEEP_SLEEP_ENTER";
+    case EVT_SLEEP_ABORT:         return "DEEP_SLEEP_ABORTED";
     default:                      return "UNKNOWN_EVENT";
     }
+}
+
+static void pend_clear(pending_queue_t *q)
+{
+    q->items[0] = PEND_NONE;
+    q->items[1] = PEND_NONE;
+    q->len = 0U;
+}
+
+static bool pend_contains(const pending_queue_t *q, pending_req_t req)
+{
+    for (uint8_t i = 0; i < q->len; i++) {
+        if (q->items[i] == req) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pend_push(pending_queue_t *q, pending_req_t req)
+{
+    if (req == PEND_NONE || pend_contains(q, req) || q->len >= 2U) {
+        return false;
+    }
+    q->items[q->len] = req;
+    q->len++;
+    return true;
+}
+
+static pending_req_t pend_pop(pending_queue_t *q)
+{
+    if (q->len == 0U) {
+        return PEND_NONE;
+    }
+    pending_req_t first = q->items[0];
+    q->items[0] = q->items[1];
+    q->items[1] = PEND_NONE;
+    q->len--;
+    return first;
 }
 
 static uint64_t awake_ms(void)
@@ -259,12 +321,17 @@ static uint64_t awake_ms(void)
     return (uint64_t)(esp_timer_get_time() / 1000LL);
 }
 
-static uint32_t rtc_now_ms_locked(void)
+/* Must be called OUTSIDE critical sections because newlib gettimeofday uses locks */
+static uint64_t rtc_raw_clock_ms(void)
 {
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    uint64_t ms = ((uint64_t)tv.tv_sec * 1000ULL) + ((uint64_t)tv.tv_usec / 1000ULL);
-    uint32_t ts = (uint32_t)ms;
+    return ((uint64_t)tv.tv_sec * 1000ULL) + ((uint64_t)tv.tv_usec / 1000ULL);
+}
+
+static uint64_t rtc_next_timestamp_locked(uint64_t raw_ms)
+{
+    uint64_t ts = raw_ms + s_rtc.time_offset_ms;
     if (ts < s_rtc.last_timestamp_ms) {
         ts = s_rtc.last_timestamp_ms;
     }
@@ -281,10 +348,30 @@ static void rtc_store_commit_locked(void)
     s_rtc.crc32 = rtc_compute_crc(&s_rtc);
 }
 
-static bool rtc_store_init_or_recover(void)
+static void rtc_append_entry_locked(uint64_t ts, event_type_t evt, log_entry_t *out_entry)
+{
+    log_entry_t entry = {0};
+    entry.timestamp_ms = ts;
+    entry.event_type = (uint8_t)evt;
+
+    s_rtc.last_timestamp_ms = ts;
+    s_rtc.entries[s_rtc.head] = entry;
+    s_rtc.head = (s_rtc.head + 1U) % LOG_RING_CAP;
+    if (s_rtc.count < LOG_RING_CAP) {
+        s_rtc.count++;
+    }
+    rtc_store_commit_locked();
+
+    if (out_entry != NULL) {
+        *out_entry = entry;
+    }
+}
+
+static bool rtc_store_init_or_recover(bool force_reset, uint64_t raw_boot_ms)
 {
     taskENTER_CRITICAL(&s_rtc_mux);
-    bool valid = (s_rtc.magic == RTC_STORE_MAGIC) &&
+    bool valid = !force_reset &&
+                 (s_rtc.magic == RTC_STORE_MAGIC) &&
                  (s_rtc.head < LOG_RING_CAP) &&
                  (s_rtc.count <= LOG_RING_CAP) &&
                  (s_rtc.crc32 == rtc_compute_crc(&s_rtc));
@@ -293,20 +380,24 @@ static bool rtc_store_init_or_recover(void)
         memset(&s_rtc, 0, sizeof(s_rtc));
         s_rtc.magic = RTC_STORE_MAGIC;
         rtc_store_commit_locked();
+    } else if ((raw_boot_ms + s_rtc.time_offset_ms) < s_rtc.last_timestamp_ms) {
+        /* Keep monotonic timestamps across warm resets that reset RTC counter */
+        s_rtc.time_offset_ms = s_rtc.last_timestamp_ms - raw_boot_ms;
+        rtc_store_commit_locked();
     }
     taskEXIT_CRITICAL(&s_rtc_mux);
     return valid;
 }
 
-static void rtc_record_event_ex(event_type_t evt, fsm_state_t current_state,
-                                bool inc_cycle, bool inc_alarm, bool inc_sleep)
+static bool rtc_record_event_ex(event_type_t evt, fsm_state_t current_state,
+                                bool inc_cycle, bool inc_alarm, bool inc_sleep,
+                                bool wait_tx_flush)
 {
+    uint64_t raw_ms = rtc_raw_clock_ms();
     log_entry_t entry;
 
     taskENTER_CRITICAL(&s_rtc_mux);
-    uint32_t ts = rtc_now_ms_locked();
-    s_rtc.last_timestamp_ms = ts;
-
+    uint64_t ts = rtc_next_timestamp_locked(raw_ms);
     if (inc_cycle) {
         s_rtc.cycles_count++;
     }
@@ -316,31 +407,48 @@ static void rtc_record_event_ex(event_type_t evt, fsm_state_t current_state,
     if (inc_sleep) {
         s_rtc.sleeps_count++;
     }
-
-    entry.timestamp_ms = ts;
-    entry.event_type = (uint8_t)evt;
-
-    s_rtc.entries[s_rtc.head] = entry;
-    s_rtc.head = (s_rtc.head + 1U) % LOG_RING_CAP;
-    if (s_rtc.count < LOG_RING_CAP) {
-        s_rtc.count++;
-    }
-    rtc_store_commit_locked();
+    rtc_append_entry_locked(ts, evt, &entry);
     taskEXIT_CRITICAL(&s_rtc_mux);
 
     if (s_log_queue != NULL) {
         log_msg_t msg = {
             .is_report = false,
+            .wait_tx_flush = wait_tx_flush,
+            .entry = entry,
+            .state_snapshot = current_state
+        };
+        return xQueueSend(s_log_queue, &msg, 0) == pdTRUE;
+    }
+    return false;
+}
+
+static void record_event(event_type_t evt, fsm_state_t current_state)
+{
+    (void)rtc_record_event_ex(evt, current_state, false, false, false, false);
+}
+
+static void rtc_revert_sleep_and_log_abort(fsm_state_t current_state)
+{
+    uint64_t raw_ms = rtc_raw_clock_ms();
+    log_entry_t entry;
+
+    taskENTER_CRITICAL(&s_rtc_mux);
+    if (s_rtc.sleeps_count > 0U) {
+        s_rtc.sleeps_count--;
+    }
+    uint64_t ts = rtc_next_timestamp_locked(raw_ms);
+    rtc_append_entry_locked(ts, EVT_SLEEP_ABORT, &entry);
+    taskEXIT_CRITICAL(&s_rtc_mux);
+
+    if (s_log_queue != NULL) {
+        log_msg_t msg = {
+            .is_report = false,
+            .wait_tx_flush = false,
             .entry = entry,
             .state_snapshot = current_state
         };
         (void)xQueueSend(s_log_queue, &msg, 0);
     }
-}
-
-static void record_event(event_type_t evt, fsm_state_t current_state)
-{
-    rtc_record_event_ex(evt, current_state, false, false, false);
 }
 
 /* ============================================================================
@@ -350,8 +458,9 @@ static void IRAM_ATTR gpio_edge_isr(void *arg)
 {
     (void)arg;
     BaseType_t higher_woken = pdFALSE;
-    if (s_fsm_handle != NULL) {
-        xTaskNotifyFromISR(s_fsm_handle, NOTIF_GPIO_EDGE, eSetBits, &higher_woken);
+    TaskHandle_t fsm_h = s_fsm_handle;
+    if (fsm_h != NULL) {
+        xTaskNotifyFromISR(fsm_h, NOTIF_GPIO_EDGE, eSetBits, &higher_woken);
         portYIELD_FROM_ISR(higher_woken);
     }
 }
@@ -375,6 +484,16 @@ static void apply_outputs(fsm_state_t state, bool lock_a, bool lock_b, bool cycl
 static bool read_pin_active(gpio_num_t pin)
 {
     return gpio_get_level(pin) == 0;
+}
+
+static bool any_input_active(void)
+{
+    for (size_t i = 0; i < IN_COUNT; i++) {
+        if (read_pin_active(s_input_pins[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void init_gpio_hardware(void)
@@ -404,9 +523,10 @@ static void init_gpio_hardware(void)
         gpio_hold_dis(s_output_pins[i]);
     }
 
-    /* Return RTC input pads to digital GPIO mode after possible Deep Sleep */
+    /* Release RTC pad hold (if any) and return RTC input pads to digital GPIO mode */
     for (size_t i = 0; i < IN_COUNT; i++) {
-        rtc_gpio_deinit(s_input_pins[i]);
+        (void)rtc_gpio_hold_dis(s_input_pins[i]);
+        (void)rtc_gpio_deinit(s_input_pins[i]);
     }
 
     const gpio_config_t in_cfg = {
@@ -429,43 +549,74 @@ static void init_gpio_hardware(void)
 }
 
 /* ============================================================================
- * Deep Sleep Entry
+ * Race-Free Deep Sleep Entry
  * ============================================================================ */
 static bool try_enter_deep_sleep(fsm_state_t state)
 {
-    /* Final check before committing to sleep so no edge is missed */
-    if (read_pin_active(PIN_REQ_A) || read_pin_active(PIN_REQ_B) ||
-        read_pin_active(PIN_DOOR_A) || read_pin_active(PIN_DOOR_B) ||
-        read_pin_active(PIN_SERVICE)) {
+    if (any_input_active()) {
         return false;
     }
 
-    rtc_record_event_ex(EVT_SLEEP_ENTER, state, false, false, true);
+    /* Clear stale notifications before queuing sleep log and waiting on UART flush */
+    (void)ulTaskNotifyValueClear(NULL, NOTIF_GPIO_EDGE | NOTIF_LOG_FLUSHED);
+    (void)xTaskNotifyStateClear(NULL);
 
+    if (any_input_active()) {
+        return false;
+    }
+
+    bool queued = rtc_record_event_ex(EVT_SLEEP_ENTER, state, false, false, true, true);
+
+    /* Wait for log_task to flush EVT_SLEEP_ENTER, aborting immediately on any GPIO input */
+    if (queued) {
+        uint64_t flush_start_ms = awake_ms();
+        for (;;) {
+            if (any_input_active()) {
+                rtc_revert_sleep_and_log_abort(state);
+                return false;
+            }
+            uint64_t elapsed = awake_ms() - flush_start_ms;
+            if (elapsed >= SLEEP_LOG_FLUSH_MS) {
+                break;
+            }
+            uint64_t remain = SLEEP_LOG_FLUSH_MS - elapsed;
+            TickType_t ticks = pdMS_TO_TICKS(remain);
+            if (ticks == 0) {
+                ticks = 1;
+            }
+            uint32_t notif = 0;
+            BaseType_t got = xTaskNotifyWait(0, NOTIF_GPIO_EDGE | NOTIF_LOG_FLUSHED, &notif, ticks);
+            if (any_input_active() || (got == pdTRUE && (notif & NOTIF_GPIO_EDGE) != 0U)) {
+                rtc_revert_sleep_and_log_abort(state);
+                return false;
+            }
+            if (got == pdTRUE && (notif & NOTIF_LOG_FLUSHED) != 0U) {
+                break;
+            }
+        }
+    }
+
+    /* Disable digital interrupts, then do one final check for edges latched right before */
+    for (size_t i = 0; i < IN_COUNT; i++) {
+        gpio_intr_disable(s_input_pins[i]);
+    }
+
+    uint32_t edge_bits = ulTaskNotifyValueClear(NULL, NOTIF_GPIO_EDGE);
+    if ((edge_bits & NOTIF_GPIO_EDGE) != 0U || any_input_active()) {
+        for (size_t i = 0; i < IN_COUNT; i++) {
+            gpio_intr_enable(s_input_pins[i]);
+        }
+        rtc_revert_sleep_and_log_abort(state);
+        return false;
+    }
+
+    /* Point of no return: silence LEDs, hold fail-secure state, and arm EXT1 wakeup */
     if (s_heart_handle != NULL) {
         vTaskSuspend(s_heart_handle);
     }
     gpio_set_level(PIN_HEART, 0);
     gpio_set_level(PIN_CYCLE, 0);
     gpio_set_level(PIN_ALARM, 0);
-
-    /* Allow log_task to flush EVT_SLEEP_ENTER cleanly */
-    for (int i = 0; i < 20; i++) {
-        if (uxQueueMessagesWaiting(s_log_queue) == 0) {
-            break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    vTaskDelay(pdMS_TO_TICKS(30));
-    fflush(stdout);
-    (void)uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
-
-    /* Detach interrupts before reconfiguring pins for RTC EXT1 wakeup */
-    for (size_t i = 0; i < IN_COUNT; i++) {
-        gpio_intr_disable(s_input_pins[i]);
-    }
-
-    /* Turn off LED outputs during sleep to save battery; fail-secure locks stay closed */
     gpio_set_level(PIN_LOCK_A, 0);
     gpio_set_level(PIN_LOCK_B, 0);
     for (size_t i = 0; i < sizeof(s_output_pins) / sizeof(s_output_pins[0]); i++) {
@@ -485,6 +636,7 @@ static bool try_enter_deep_sleep(fsm_state_t state)
         ext1_mask |= (1ULL << wake_pins[i]);
     }
 
+    ESP_ERROR_CHECK(esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON));
     ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(ext1_mask, ESP_EXT1_WAKEUP_ANY_LOW));
     esp_deep_sleep_start();
     return true;
@@ -510,16 +662,18 @@ static void heart_task(void *arg)
 
 /* ============================================================================
  * Log & Report Task (Priority 2)
- * Sole writer to stdout: guarantees atomic lines and zero interleaving.
+ * Sole writer to stdout and UART TX flush: guarantees atomic lines.
  * ============================================================================ */
 static void print_service_report(fsm_state_t current_state)
 {
+    uint64_t raw_ms = rtc_raw_clock_ms();
+    uint64_t awake_now = awake_ms();
     rtc_store_t snap;
-    uint32_t now_ts;
+    uint64_t now_ts;
 
     taskENTER_CRITICAL(&s_rtc_mux);
     snap = s_rtc;
-    now_ts = rtc_now_ms_locked();
+    now_ts = rtc_next_timestamp_locked(raw_ms);
     taskEXIT_CRITICAL(&s_rtc_mux);
 
     uint32_t valid_count = snap.count;
@@ -528,15 +682,18 @@ static void print_service_report(fsm_state_t current_state)
     }
 
     printf("\n==================== AIRLOCK SERVICE REPORT ====================\n");
-    printf("State: %s | Uptime(RTC): %" PRIu32 " ms\n", state_name(current_state), now_ts);
+    printf("State: %s | RTC time: %" PRIu64 " ms (awake: %" PRIu64 " ms)\n",
+           state_name(current_state), now_ts, awake_now);
     printf("Counters: cycles=%" PRIu32 ", alarms=%" PRIu32 ", sleeps=%" PRIu32 "\n",
            snap.cycles_count, snap.alarms_count, snap.sleeps_count);
     printf("Heap: free=%" PRIu32 " B, min_free=%" PRIu32 " B\n",
            (uint32_t)esp_get_free_heap_size(),
            (uint32_t)esp_get_minimum_free_heap_size());
 
-    UBaseType_t hwm_heart = uxTaskGetStackHighWaterMark(s_heart_handle);
-    UBaseType_t hwm_fsm = uxTaskGetStackHighWaterMark(s_fsm_handle);
+    TaskHandle_t h_heart = s_heart_handle;
+    TaskHandle_t h_fsm = s_fsm_handle;
+    UBaseType_t hwm_heart = (h_heart != NULL) ? uxTaskGetStackHighWaterMark(h_heart) : 0;
+    UBaseType_t hwm_fsm = (h_fsm != NULL) ? uxTaskGetStackHighWaterMark(h_fsm) : 0;
     UBaseType_t hwm_log = uxTaskGetStackHighWaterMark(NULL);
     printf("Stacks free (HWM): heart=%u/%u B, fsm=%u/%u B, log=%u/%u B\n",
            (unsigned)(hwm_heart * sizeof(StackType_t)), (unsigned)HEART_STACK_BYTES,
@@ -547,7 +704,7 @@ static void print_service_report(fsm_state_t current_state)
     uint32_t start = (snap.count < LOG_RING_CAP) ? 0U : snap.head;
     for (uint32_t i = 0; i < valid_count; i++) {
         uint32_t idx = (start + i) % LOG_RING_CAP;
-        printf("  [%02" PRIu32 "] %8" PRIu32 " ms : %s\n",
+        printf("  [%02" PRIu32 "] %8" PRIu64 " ms : %s\n",
                i + 1U,
                snap.entries[idx].timestamp_ms,
                event_name((event_type_t)snap.entries[idx].event_type));
@@ -566,11 +723,18 @@ static void log_task(void *arg)
             if (msg.is_report) {
                 print_service_report(msg.state_snapshot);
             } else {
-                printf("[%8" PRIu32 " ms] [%-10s] %s\n",
+                printf("[%8" PRIu64 " ms] [%-12s] %s\n",
                        msg.entry.timestamp_ms,
                        state_name(msg.state_snapshot),
                        event_name((event_type_t)msg.entry.event_type));
                 fflush(stdout);
+            }
+            if (msg.wait_tx_flush) {
+                (void)uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
+                TaskHandle_t fsm_h = s_fsm_handle;
+                if (fsm_h != NULL) {
+                    (void)xTaskNotify(fsm_h, NOTIF_LOG_FLUSHED, eSetBits);
+                }
             }
         }
     }
@@ -579,18 +743,23 @@ static void log_task(void *arg)
 /* ============================================================================
  * FSM & Input Debounce Task (Priority 4)
  * ============================================================================ */
-typedef struct {
-    fsm_state_t initial_state;
-} boot_context_t;
-
-static boot_context_t s_boot_ctx;
+static uint64_t update_wait_ms(uint64_t best_ms, uint64_t elapsed_ms, uint64_t target_ms)
+{
+    uint64_t rem = (elapsed_ms < target_ms) ? (target_ms - elapsed_ms) : 1ULL;
+    return (rem < best_ms) ? rem : best_ms;
+}
 
 static void fsm_task(void *arg)
 {
     const boot_context_t *boot = (const boot_context_t *)arg;
 
     fsm_state_t state = boot->initial_state;
-    pending_req_t pending_req = PEND_NONE;
+    pending_queue_t pend;
+    pend_clear(&pend);
+    if (boot->initial_pending != PEND_NONE) {
+        (void)pend_push(&pend, boot->initial_pending);
+    }
+
     uint64_t now_ms = awake_ms();
     uint64_t state_enter_ms = now_ms;
     uint64_t last_activity_ms = now_ms;
@@ -669,7 +838,7 @@ static void fsm_task(void *arg)
                     } else {
                         state = STATE_IDLE;
                         state_enter_ms = now_ms;
-                        pending_req = PEND_NONE;
+                        pend_clear(&pend);
                         open_warned = false;
                         record_event(EVT_ALARM_RESET, state);
                     }
@@ -680,6 +849,8 @@ static void fsm_task(void *arg)
             if (service_holding && !service_long_handled && s_log_queue != NULL) {
                 log_msg_t rpt = {
                     .is_report = true,
+                    .wait_tx_flush = false,
+                    .entry = {0},
                     .state_snapshot = state
                 };
                 (void)xQueueSend(s_log_queue, &rpt, 0);
@@ -701,7 +872,7 @@ static void fsm_task(void *arg)
                 if (state != STATE_EMERGENCY) {
                     state = STATE_EMERGENCY;
                     state_enter_ms = now_ms;
-                    pending_req = PEND_NONE;
+                    pend_clear(&pend);
                     open_warned = false;
                     record_event(EVT_EMERGENCY_OPEN, state);
                 }
@@ -712,6 +883,7 @@ static void fsm_task(void *arg)
         }
 
         /* 4. Immediate Breach Detection (highest priority security check) */
+        bool entered_breach_this_tick = false;
         if (state != STATE_EMERGENCY && state != STATE_ALARM_BREACH) {
             bool lock_a_now = (state != STATE_UNLOCKED_A && state != STATE_OPEN_A);
             bool lock_b_now = (state != STATE_UNLOCKED_B && state != STATE_OPEN_B);
@@ -719,16 +891,21 @@ static void fsm_task(void *arg)
             if (door_a_open && lock_a_now) {
                 state = STATE_ALARM_BREACH;
                 state_enter_ms = now_ms;
-                pending_req = PEND_NONE;
+                pend_clear(&pend);
                 open_warned = false;
-                rtc_record_event_ex(EVT_ALARM_BREACH_A, state, false, true, false);
+                entered_breach_this_tick = true;
+                (void)rtc_record_event_ex(EVT_ALARM_BREACH_A, state, false, true, false, false);
                 last_activity_ms = now_ms;
-            } else if (door_b_open && lock_b_now) {
-                state = STATE_ALARM_BREACH;
-                state_enter_ms = now_ms;
-                pending_req = PEND_NONE;
-                open_warned = false;
-                rtc_record_event_ex(EVT_ALARM_BREACH_B, state, false, true, false);
+            }
+            if (door_b_open && lock_b_now) {
+                if (!entered_breach_this_tick) {
+                    state = STATE_ALARM_BREACH;
+                    state_enter_ms = now_ms;
+                    pend_clear(&pend);
+                    open_warned = false;
+                    entered_breach_this_tick = true;
+                }
+                (void)rtc_record_event_ex(EVT_ALARM_BREACH_B, state, false, true, false, false);
                 last_activity_ms = now_ms;
             }
         }
@@ -736,18 +913,27 @@ static void fsm_task(void *arg)
         /* 5. Main Airlock FSM Transitions */
         switch (state) {
         case STATE_IDLE:
-            if (pending_req == PEND_A) {
-                pending_req = PEND_NONE;
-                state = STATE_UNLOCKED_A;
-                state_enter_ms = now_ms;
-                record_event(EVT_UNLOCK_A, state);
-                last_activity_ms = now_ms;
-            } else if (pending_req == PEND_B) {
-                pending_req = PEND_NONE;
-                state = STATE_UNLOCKED_B;
-                state_enter_ms = now_ms;
-                record_event(EVT_UNLOCK_B, state);
-                last_activity_ms = now_ms;
+            if (pend.len > 0U) {
+                pending_req_t next_req = pend_pop(&pend);
+                if (next_req == PEND_A) {
+                    state = STATE_UNLOCKED_A;
+                    state_enter_ms = now_ms;
+                    record_event(EVT_UNLOCK_A, state);
+                    last_activity_ms = now_ms;
+                    if (rose[IN_REQ_B] && pend_push(&pend, PEND_B)) {
+                        record_event(EVT_REQ_B, state);
+                    }
+                } else if (next_req == PEND_B) {
+                    state = STATE_UNLOCKED_B;
+                    state_enter_ms = now_ms;
+                    record_event(EVT_UNLOCK_B, state);
+                    last_activity_ms = now_ms;
+                    if (rose[IN_REQ_A] && pend_push(&pend, PEND_A)) {
+                        record_event(EVT_REQ_A, state);
+                    }
+                }
+            } else if (rose[IN_REQ_A] && rose[IN_REQ_B]) {
+                /* Simultaneous press: keep locked while 2 s emergency timer runs */
             } else if (rose[IN_REQ_A]) {
                 record_event(EVT_REQ_A, state);
                 state = STATE_UNLOCKED_A;
@@ -764,8 +950,7 @@ static void fsm_task(void *arg)
             break;
 
         case STATE_UNLOCKED_A:
-            if (rose[IN_REQ_B] && pending_req == PEND_NONE) {
-                pending_req = PEND_B;
+            if (rose[IN_REQ_B] && pend_push(&pend, PEND_B)) {
                 record_event(EVT_REQ_B, state);
             }
             if (door_a_open) {
@@ -779,12 +964,23 @@ static void fsm_task(void *arg)
                 state_enter_ms = now_ms;
                 record_event(EVT_AUTO_LOCK_A, state);
                 last_activity_ms = now_ms;
+                if (pend.len > 0U) {
+                    pending_req_t next_req = pend_pop(&pend);
+                    if (next_req == PEND_B) {
+                        state = STATE_UNLOCKED_B;
+                        state_enter_ms = now_ms;
+                        record_event(EVT_UNLOCK_B, state);
+                    } else if (next_req == PEND_A) {
+                        state = STATE_UNLOCKED_A;
+                        state_enter_ms = now_ms;
+                        record_event(EVT_UNLOCK_A, state);
+                    }
+                }
             }
             break;
 
         case STATE_UNLOCKED_B:
-            if (rose[IN_REQ_A] && pending_req == PEND_NONE) {
-                pending_req = PEND_A;
+            if (rose[IN_REQ_A] && pend_push(&pend, PEND_A)) {
                 record_event(EVT_REQ_A, state);
             }
             if (door_b_open) {
@@ -798,12 +994,23 @@ static void fsm_task(void *arg)
                 state_enter_ms = now_ms;
                 record_event(EVT_AUTO_LOCK_B, state);
                 last_activity_ms = now_ms;
+                if (pend.len > 0U) {
+                    pending_req_t next_req = pend_pop(&pend);
+                    if (next_req == PEND_A) {
+                        state = STATE_UNLOCKED_A;
+                        state_enter_ms = now_ms;
+                        record_event(EVT_UNLOCK_A, state);
+                    } else if (next_req == PEND_B) {
+                        state = STATE_UNLOCKED_B;
+                        state_enter_ms = now_ms;
+                        record_event(EVT_UNLOCK_B, state);
+                    }
+                }
             }
             break;
 
         case STATE_OPEN_A:
-            if (rose[IN_REQ_B] && pending_req == PEND_NONE) {
-                pending_req = PEND_B;
+            if (rose[IN_REQ_B] && pend_push(&pend, PEND_B)) {
                 record_event(EVT_REQ_B, state);
             }
             if (!door_a_open) {
@@ -822,8 +1029,7 @@ static void fsm_task(void *arg)
             break;
 
         case STATE_OPEN_B:
-            if (rose[IN_REQ_A] && pending_req == PEND_NONE) {
-                pending_req = PEND_A;
+            if (rose[IN_REQ_A] && pend_push(&pend, PEND_A)) {
                 record_event(EVT_REQ_A, state);
             }
             if (!door_b_open) {
@@ -842,25 +1048,23 @@ static void fsm_task(void *arg)
             break;
 
         case STATE_DECONTAM:
-            if (rose[IN_REQ_A] && pending_req == PEND_NONE) {
-                pending_req = PEND_A;
+            if (rose[IN_REQ_A] && pend_push(&pend, PEND_A)) {
                 record_event(EVT_REQ_A, state);
-            } else if (rose[IN_REQ_B] && pending_req == PEND_NONE) {
-                pending_req = PEND_B;
+            }
+            if (rose[IN_REQ_B] && pend_push(&pend, PEND_B)) {
                 record_event(EVT_REQ_B, state);
             }
 
             if ((now_ms - state_enter_ms) >= DECONTAM_DURATION_MS) {
-                rtc_record_event_ex(EVT_CYCLE_DONE, STATE_IDLE, true, false, false);
+                (void)rtc_record_event_ex(EVT_CYCLE_DONE, state, true, false, false, false);
                 last_activity_ms = now_ms;
 
-                if (pending_req == PEND_A) {
-                    pending_req = PEND_NONE;
+                pending_req_t next_req = pend_pop(&pend);
+                if (next_req == PEND_A) {
                     state = STATE_UNLOCKED_A;
                     state_enter_ms = now_ms;
                     record_event(EVT_UNLOCK_A, state);
-                } else if (pending_req == PEND_B) {
-                    pending_req = PEND_NONE;
+                } else if (next_req == PEND_B) {
                     state = STATE_UNLOCKED_B;
                     state_enter_ms = now_ms;
                     record_event(EVT_UNLOCK_B, state);
@@ -872,8 +1076,43 @@ static void fsm_task(void *arg)
             break;
 
         case STATE_ALARM_BREACH:
+            if (!entered_breach_this_tick) {
+                if (rose[IN_DOOR_A]) {
+                    (void)rtc_record_event_ex(EVT_ALARM_BREACH_A, state, false, true, false, false);
+                    last_activity_ms = now_ms;
+                }
+                if (rose[IN_DOOR_B]) {
+                    (void)rtc_record_event_ex(EVT_ALARM_BREACH_B, state, false, true, false, false);
+                    last_activity_ms = now_ms;
+                }
+                if (fell[IN_DOOR_A]) {
+                    record_event(EVT_CLOSE_A, state);
+                    last_activity_ms = now_ms;
+                }
+                if (fell[IN_DOOR_B]) {
+                    record_event(EVT_CLOSE_B, state);
+                    last_activity_ms = now_ms;
+                }
+            }
+            break;
+
         case STATE_EMERGENCY:
-            /* Exit handled in SERVICE 3s hold block above */
+            if (rose[IN_DOOR_A]) {
+                record_event(EVT_OPEN_A, state);
+                last_activity_ms = now_ms;
+            }
+            if (fell[IN_DOOR_A]) {
+                record_event(EVT_CLOSE_A, state);
+                last_activity_ms = now_ms;
+            }
+            if (rose[IN_DOOR_B]) {
+                record_event(EVT_OPEN_B, state);
+                last_activity_ms = now_ms;
+            }
+            if (fell[IN_DOOR_B]) {
+                record_event(EVT_CLOSE_B, state);
+                last_activity_ms = now_ms;
+            }
             break;
         }
 
@@ -890,7 +1129,9 @@ static void fsm_task(void *arg)
         case STATE_OPEN_A:
             out_lock_a = false;
             if (state == STATE_OPEN_A && open_warned) {
-                uint64_t elapsed = now_ms - state_enter_ms - OPEN_WARN_TIMEOUT_MS;
+                uint64_t elapsed = (now_ms >= state_enter_ms + OPEN_WARN_TIMEOUT_MS)
+                                       ? (now_ms - state_enter_ms - OPEN_WARN_TIMEOUT_MS)
+                                       : 0ULL;
                 out_alarm = ((elapsed / WARN_HALF_PERIOD_MS) % 2ULL) == 0ULL;
             }
             break;
@@ -898,7 +1139,9 @@ static void fsm_task(void *arg)
         case STATE_OPEN_B:
             out_lock_b = false;
             if (state == STATE_OPEN_B && open_warned) {
-                uint64_t elapsed = now_ms - state_enter_ms - OPEN_WARN_TIMEOUT_MS;
+                uint64_t elapsed = (now_ms >= state_enter_ms + OPEN_WARN_TIMEOUT_MS)
+                                       ? (now_ms - state_enter_ms - OPEN_WARN_TIMEOUT_MS)
+                                       : 0ULL;
                 out_alarm = ((elapsed / WARN_HALF_PERIOD_MS) % 2ULL) == 0ULL;
             }
             break;
@@ -923,7 +1166,7 @@ static void fsm_task(void *arg)
 
         /* 7. Deep Sleep Check (60 s idle, doors closed, no alarm, no held buttons) */
         bool ready_for_sleep = (state == STATE_IDLE) &&
-                               (pending_req == PEND_NONE) &&
+                               (pend.len == 0U) &&
                                !any_debouncing &&
                                !door_a_open && !door_b_open &&
                                !req_a_held && !req_b_held && !service_held;
@@ -931,25 +1174,102 @@ static void fsm_task(void *arg)
         if (ready_for_sleep && (now_ms - last_activity_ms) >= SLEEP_INACTIVITY_MS) {
             if (!try_enter_deep_sleep(state)) {
                 last_activity_ms = awake_ms();
+                continue;
             }
         }
 
-        /* 8. Sleep Until Next GPIO Edge or Next Active Timer Tick (No Busy-Wait) */
+        /* 8. Event-Driven Wait Until Exact Next Deadline or GPIO Edge */
+        uint64_t next_wait_ms = UINT64_MAX;
+
+        for (size_t i = 0; i < IN_COUNT; i++) {
+            if (inputs[i].debouncing) {
+                next_wait_ms = update_wait_ms(next_wait_ms,
+                                              now_ms - inputs[i].last_edge_ms,
+                                              DEBOUNCE_MS);
+            }
+        }
+
+        if (service_holding && service_held && !service_long_handled) {
+            next_wait_ms = update_wait_ms(next_wait_ms,
+                                          now_ms - service_since_ms,
+                                          SERVICE_RESET_HOLD_MS);
+        }
+
+        if (both_req_holding && !emergency_hold_handled) {
+            next_wait_ms = update_wait_ms(next_wait_ms,
+                                          now_ms - both_req_since_ms,
+                                          EMERGENCY_HOLD_MS);
+        }
+
+        switch (state) {
+        case STATE_IDLE:
+            if (ready_for_sleep) {
+                next_wait_ms = update_wait_ms(next_wait_ms,
+                                              now_ms - last_activity_ms,
+                                              SLEEP_INACTIVITY_MS);
+            }
+            break;
+
+        case STATE_UNLOCKED_A:
+        case STATE_UNLOCKED_B:
+            next_wait_ms = update_wait_ms(next_wait_ms,
+                                          now_ms - state_enter_ms,
+                                          UNLOCK_TIMEOUT_MS);
+            break;
+
+        case STATE_OPEN_A:
+        case STATE_OPEN_B:
+            if (!open_warned) {
+                next_wait_ms = update_wait_ms(next_wait_ms,
+                                              now_ms - state_enter_ms,
+                                              OPEN_WARN_TIMEOUT_MS);
+            } else {
+                uint64_t warn_elapsed = (now_ms >= state_enter_ms + OPEN_WARN_TIMEOUT_MS)
+                                            ? (now_ms - state_enter_ms - OPEN_WARN_TIMEOUT_MS)
+                                            : 0ULL;
+                uint64_t blink_rem = WARN_HALF_PERIOD_MS - (warn_elapsed % WARN_HALF_PERIOD_MS);
+                if (blink_rem < next_wait_ms) {
+                    next_wait_ms = blink_rem;
+                }
+            }
+            break;
+
+        case STATE_DECONTAM: {
+            uint64_t elapsed = now_ms - state_enter_ms;
+            next_wait_ms = update_wait_ms(next_wait_ms, elapsed, DECONTAM_DURATION_MS);
+            uint64_t blink_rem = CYCLE_HALF_PERIOD_MS - (elapsed % CYCLE_HALF_PERIOD_MS);
+            if (blink_rem < next_wait_ms) {
+                next_wait_ms = blink_rem;
+            }
+            break;
+        }
+
+        case STATE_ALARM_BREACH: {
+            uint64_t elapsed = now_ms - state_enter_ms;
+            uint64_t blink_rem = BREACH_HALF_PERIOD_MS - (elapsed % BREACH_HALF_PERIOD_MS);
+            if (blink_rem < next_wait_ms) {
+                next_wait_ms = blink_rem;
+            }
+            break;
+        }
+
+        case STATE_EMERGENCY:
+            /* Constant alarm LED and no state timer: wait purely for GPIO edges */
+            break;
+        }
+
         TickType_t wait_ticks;
-        if (ready_for_sleep) {
-            uint64_t elapsed_idle = now_ms - last_activity_ms;
-            uint64_t remain_ms = (elapsed_idle < SLEEP_INACTIVITY_MS)
-                                     ? (SLEEP_INACTIVITY_MS - elapsed_idle)
-                                     : FSM_ACTIVE_TICK_MS;
-            if (remain_ms < FSM_ACTIVE_TICK_MS) {
-                remain_ms = FSM_ACTIVE_TICK_MS;
-            }
-            wait_ticks = pdMS_TO_TICKS(remain_ms);
-            if (wait_ticks == 0) {
-                wait_ticks = 1;
-            }
+        if (next_wait_ms == UINT64_MAX) {
+            wait_ticks = portMAX_DELAY;
         } else {
-            wait_ticks = pdMS_TO_TICKS(FSM_ACTIVE_TICK_MS);
+            uint64_t ticks64 = (next_wait_ms + (uint64_t)portTICK_PERIOD_MS - 1ULL) /
+                               (uint64_t)portTICK_PERIOD_MS;
+            if (ticks64 == 0ULL) {
+                ticks64 = 1ULL;
+            } else if (ticks64 >= (uint64_t)portMAX_DELAY) {
+                ticks64 = (uint64_t)portMAX_DELAY - 1ULL;
+            }
+            wait_ticks = (TickType_t)ticks64;
         }
 
         uint32_t notif = 0;
@@ -965,11 +1285,15 @@ void app_main(void)
     /* Static line buffer prevents newlib stdio from calling malloc later */
     (void)setvbuf(stdout, s_stdout_buf, _IOLBF, sizeof(s_stdout_buf));
 
-    bool rtc_ok = rtc_store_init_or_recover();
+    uint64_t boot_raw_ms = rtc_raw_clock_ms();
+    esp_reset_reason_t reset_reason = esp_reset_reason();
     esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
     uint64_t wake_mask = (wake_cause == ESP_SLEEP_WAKEUP_EXT1)
                              ? esp_sleep_get_ext1_wakeup_status()
                              : 0ULL;
+
+    bool force_reset = (reset_reason == ESP_RST_POWERON);
+    bool rtc_ok = rtc_store_init_or_recover(force_reset, boot_raw_ms);
 
     init_gpio_hardware();
 
@@ -978,42 +1302,72 @@ void app_main(void)
                                      s_log_queue_storage,
                                      &s_log_queue_ctrl);
 
-    /* Determine initial FSM state and log wakeup reason as the first entry */
+    /* Determine initial FSM state and log wakeup/reset reason as the first entry */
     memset(&s_boot_ctx, 0, sizeof(s_boot_ctx));
     s_boot_ctx.initial_state = STATE_IDLE;
+    s_boot_ctx.initial_pending = PEND_NONE;
 
-    if (wake_cause == ESP_SLEEP_WAKEUP_EXT1) {
-        if ((wake_mask & (1ULL << PIN_DOOR_A)) || read_pin_active(PIN_DOOR_A)) {
-            record_event(EVT_WAKE_DOOR_A, STATE_ALARM_BREACH);
+    if (reset_reason == ESP_RST_DEEPSLEEP || wake_cause == ESP_SLEEP_WAKEUP_EXT1) {
+        bool door_a_trig = ((wake_mask & (1ULL << PIN_DOOR_A)) != 0ULL) || read_pin_active(PIN_DOOR_A);
+        bool door_b_trig = ((wake_mask & (1ULL << PIN_DOOR_B)) != 0ULL) || read_pin_active(PIN_DOOR_B);
+
+        if (door_a_trig || door_b_trig) {
+            record_event(door_a_trig ? EVT_WAKE_DOOR_A : EVT_WAKE_DOOR_B, STATE_ALARM_BREACH);
+            if (!rtc_ok) {
+                record_event(EVT_RTC_CORRUPT, STATE_ALARM_BREACH);
+            }
             s_boot_ctx.initial_state = STATE_ALARM_BREACH;
-            rtc_record_event_ex(EVT_ALARM_BREACH_A, STATE_ALARM_BREACH, false, true, false);
-        } else if ((wake_mask & (1ULL << PIN_DOOR_B)) || read_pin_active(PIN_DOOR_B)) {
-            record_event(EVT_WAKE_DOOR_B, STATE_ALARM_BREACH);
-            s_boot_ctx.initial_state = STATE_ALARM_BREACH;
-            rtc_record_event_ex(EVT_ALARM_BREACH_B, STATE_ALARM_BREACH, false, true, false);
-        } else if (wake_mask & (1ULL << PIN_REQ_A)) {
-            record_event(EVT_WAKE_REQ_A, STATE_IDLE);
-            s_boot_ctx.initial_state = STATE_UNLOCKED_A;
-            record_event(EVT_REQ_A, STATE_IDLE);
-            record_event(EVT_UNLOCK_A, STATE_UNLOCKED_A);
-        } else if (wake_mask & (1ULL << PIN_REQ_B)) {
-            record_event(EVT_WAKE_REQ_B, STATE_IDLE);
-            s_boot_ctx.initial_state = STATE_UNLOCKED_B;
-            record_event(EVT_REQ_B, STATE_IDLE);
-            record_event(EVT_UNLOCK_B, STATE_UNLOCKED_B);
+            if (door_a_trig) {
+                (void)rtc_record_event_ex(EVT_ALARM_BREACH_A, STATE_ALARM_BREACH, false, true, false, false);
+            }
+            if (door_b_trig) {
+                (void)rtc_record_event_ex(EVT_ALARM_BREACH_B, STATE_ALARM_BREACH, false, true, false, false);
+            }
+        } else if ((wake_mask & ((1ULL << PIN_REQ_A) | (1ULL << PIN_REQ_B))) != 0ULL) {
+            bool req_a_trig = (wake_mask & (1ULL << PIN_REQ_A)) != 0ULL;
+            bool req_b_trig = (wake_mask & (1ULL << PIN_REQ_B)) != 0ULL;
+
+            if (req_a_trig) {
+                record_event(EVT_WAKE_REQ_A, STATE_IDLE);
+                if (!rtc_ok) {
+                    record_event(EVT_RTC_CORRUPT, STATE_IDLE);
+                }
+                record_event(EVT_REQ_A, STATE_IDLE);
+                s_boot_ctx.initial_state = STATE_UNLOCKED_A;
+                record_event(EVT_UNLOCK_A, STATE_UNLOCKED_A);
+                if (req_b_trig) {
+                    s_boot_ctx.initial_pending = PEND_B;
+                    record_event(EVT_REQ_B, STATE_UNLOCKED_A);
+                }
+            } else {
+                record_event(EVT_WAKE_REQ_B, STATE_IDLE);
+                if (!rtc_ok) {
+                    record_event(EVT_RTC_CORRUPT, STATE_IDLE);
+                }
+                record_event(EVT_REQ_B, STATE_IDLE);
+                s_boot_ctx.initial_state = STATE_UNLOCKED_B;
+                record_event(EVT_UNLOCK_B, STATE_UNLOCKED_B);
+            }
         } else {
             record_event(EVT_WAKE_OTHER, STATE_IDLE);
+            if (!rtc_ok) {
+                record_event(EVT_RTC_CORRUPT, STATE_IDLE);
+            }
         }
     } else {
-        (void)rtc_ok;
-        record_event(EVT_BOOT_COLD, STATE_IDLE);
-        /* Check immediate tamper if door is already open at cold power-on */
+        if (force_reset || !rtc_ok) {
+            record_event(EVT_BOOT_COLD, STATE_IDLE);
+        } else {
+            record_event(EVT_BOOT_RESET, STATE_IDLE);
+        }
+        /* Check immediate tamper if door(s) already open at boot/reset */
         if (read_pin_active(PIN_DOOR_A)) {
             s_boot_ctx.initial_state = STATE_ALARM_BREACH;
-            rtc_record_event_ex(EVT_ALARM_BREACH_A, STATE_ALARM_BREACH, false, true, false);
-        } else if (read_pin_active(PIN_DOOR_B)) {
+            (void)rtc_record_event_ex(EVT_ALARM_BREACH_A, STATE_ALARM_BREACH, false, true, false, false);
+        }
+        if (read_pin_active(PIN_DOOR_B)) {
             s_boot_ctx.initial_state = STATE_ALARM_BREACH;
-            rtc_record_event_ex(EVT_ALARM_BREACH_B, STATE_ALARM_BREACH, false, true, false);
+            (void)rtc_record_event_ex(EVT_ALARM_BREACH_B, STATE_ALARM_BREACH, false, true, false, false);
         }
     }
 
@@ -1023,16 +1377,6 @@ void app_main(void)
                   s_boot_ctx.initial_state != STATE_UNLOCKED_B,
                   false,
                   s_boot_ctx.initial_state == STATE_ALARM_BREACH);
-
-    s_log_handle = xTaskCreateStaticPinnedToCore(
-        log_task,
-        "log_task",
-        LOG_STACK_BYTES / sizeof(StackType_t),
-        NULL,
-        LOG_TASK_PRIO,
-        s_log_stack,
-        &s_log_tcb,
-        1);
 
     s_fsm_handle = xTaskCreateStaticPinnedToCore(
         fsm_task,
@@ -1053,4 +1397,14 @@ void app_main(void)
         s_heart_stack,
         &s_heart_tcb,
         0);
+
+    s_log_handle = xTaskCreateStaticPinnedToCore(
+        log_task,
+        "log_task",
+        LOG_STACK_BYTES / sizeof(StackType_t),
+        NULL,
+        LOG_TASK_PRIO,
+        s_log_stack,
+        &s_log_tcb,
+        1);
 }
