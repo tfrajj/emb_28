@@ -142,7 +142,6 @@ Source: https://github.com/ValeriiaOmelchenko/emb_28/blob/main/6.mini/Task.md
   $$R = \frac{3.3\text{ В} - 2.0\text{ В}}{0.004\text{ А}} = 325\ \Omega \implies \text{обираємо стандартний } 330\ \Omega \quad (I \approx 3.9\text{ мА}).$$
 - Для класичних зелених GaP/GaAsP LED (`HEART`, `LOCK_A`, `LOCK_B`, $V_f \approx 2.1..2.2\text{ В}$):
   $$R = \frac{3.3\text{ В} - 2.1\text{ В}}{0.0036\text{ А}} \approx 333\ \Omega \implies \text{обираємо стандартний } 330\ \Omega \quad (I \approx 3.3..3.6\text{ мА}).$$
-  > **Примітка щодо сучасних яскравих зелених InGaN LED**: якщо встановлено світлодіоди з $V_f \approx 2.8..3.1\text{ В}$, резистор `330 Ω` дасть надто малий струм (< 1.5 мА); у такому разі слід зменшити опір до `68..100 Ω` або використати LED із нижчим падінням ($V_f \approx 2.0..2.2\text{ В}$).
 
 #### Поведінка замків і пінів у Deep Sleep
 
@@ -241,8 +240,6 @@ stateDiagram-v2
 ---
 
 ### Як перевірити кожну вимогу
-
-Після прошивки (`pio run -t upload && pio device monitor -b 115200`, або `pio run -e esp32-s3-devkitc-1 -t upload` для DevKitC-1-N8):
 
 1. **Звичайний прохід `A -> B`**:
    - У спокої `LOCK_A` і `LOCK_B` світяться.
