@@ -61,13 +61,13 @@ Source: https://github.com/ValeriiaOmelchenko/emb_28/blob/main/6.mini/Task.md
 
 ## Що здати
 
-- Код (PlatformIO, ESP-IDF, C).
-- README:
-    - таблиця підключення пінів і схема входів;
-    - схема архітектури: які є задачі, з якими пріоритетами, як вони обмінюються даними і чому саме так;
-    - діаграма станів шлюзу;
-    - як перевірити кожну вимогу.
-- Лог монітора порта, де видно сценарії:
+- [x] Код (PlatformIO, ESP-IDF, C).
+- [x] README:
+    - [x] таблиця підключення пінів і схема входів;
+    - [x] схема архітектури: які є задачі, з якими пріоритетами, як вони обмінюються даними і чому саме так;
+    - [x] діаграма станів шлюзу;
+    - [x] як перевірити кожну вимогу.
+- [x] Лог монітора порта, де видно сценарії:
     1. звичайний прохід A -> B;
     2. запит B під час знезараження - виконано після циклу;
     3. двері не відчинили за 10 с - замкнулися;
@@ -76,15 +76,11 @@ Source: https://github.com/ValeriiaOmelchenko/emb_28/blob/main/6.mini/Task.md
     6. аварійне відкриття і повернення;
     7. засинання, пробудження від кнопки і від датчика дверей, журнал після пробудження;
     8. звіт до і після 10 хв роботи (памʼять, запас стеків).
-
-## Додатково (за бажанням)
-
-- Датчик присутності в камері (PIR, цифровий вихід): знезараження стартує лише тоді, коли в камері хтось є, а двері не відмикаються назовні, доки цикл не закінчився.
-- Активний зумер (цифровий вихід) дублює тривогу.
-- Рахунок "пройдених людей" за напрямком: A -> B і B -> A окремо.
 ---
 
 ## Виконання
+
+![](../assembly.jpeg)
 
 ### Конфігурація плати та збірки
 
@@ -252,58 +248,196 @@ stateDiagram-v2
    - У спокої `LOCK_A` і `LOCK_B` світяться.
    - Натисніть `REQ_A`: `LOCK_A` гасне (< 50 мс в активному режимі), `LOCK_B` лишається світити.
    - Натисніть і утримуйте `DOOR_A` (відчинення), потім відпустіть (зачинення): `LOCK_A` одразу засвічується, `CYCLE` блимає 2 рази/с протягом 5 с (`DECONTAM`), далі обидва замки світяться.
+
+    ```sh
+    [  215870 ms] [IDLE        ] REQ_A
+    [  215870 ms] [UNLOCKED_A  ] UNLOCK_A
+    [  217744 ms] [OPEN_A      ] DOOR_A_OPEN
+    [  219054 ms] [OPEN_A      ] DOOR_A_CLOSE
+    [  219054 ms] [DECONTAM    ] LOCK_A
+    [  219054 ms] [DECONTAM    ] DECONTAM_START
+    [  224054 ms] [DECONTAM    ] DECONTAM_DONE
+    ```
 2. **Запит `B` під час відчинення `A` або знезараження (та черга на 2 запити)**:
    - Під час утримання `DOOR_A` або впродовж 5 с миготіння `CYCLE` натисніть `REQ_B` двічі.
    - Переконайтеся в логах, що зафіксовано лише один запит `REQ_B`, і одразу по завершенню `DECONTAM_DONE` автоматично виконується `UNLOCK_B` (`LOCK_B` гасне). Якщо під час `DECONTAM` натиснути і `REQ_A`, і `REQ_B`, обидва запити стають у FIFO-чергу й не губляться.
+
+   ```sh
+    [  465656 ms] [IDLE        ] REQ_A
+    [  465657 ms] [UNLOCKED_A  ] UNLOCK_A
+    [  466666 ms] [OPEN_A      ] DOOR_A_OPEN
+    [  467606 ms] [OPEN_A      ] REQ_B
+    [  468546 ms] [OPEN_A      ] DOOR_A_CLOSE
+    [  468547 ms] [DECONTAM    ] LOCK_A
+    [  468547 ms] [DECONTAM    ] DECONTAM_START
+    [  473546 ms] [DECONTAM    ] DECONTAM_DONE
+    [  473547 ms] [UNLOCKED_B  ] UNLOCK_B
+   ```
 3. **Автозамикання через 10 с**:
    - Натисніть `REQ_A`, не чіпайте `DOOR_A`. Через 10 с `LOCK_A` знову засвітиться, в лог запишеться `AUTO_LOCK_A_TIMEOUT` (а за наявності відкладеного `REQ_B` одразу відбудеться перехід у `UNLOCKED_B`).
+
+    ```sh
+    [  640782 ms] [IDLE        ] REQ_A
+    [  640782 ms] [UNLOCKED_A  ] UNLOCK_A
+    [  650785 ms] [IDLE        ] AUTO_LOCK_A_TIMEOUT
+   ```
 4. **Попередження про відчинені двері > 20 с**:
    - Натисніть `REQ_A`, затисніть `DOOR_A` довше 20 с. Через 20 с в лозі з'явиться `WARN_DOOR_A_OPEN_20S`, а `ALARM` почне повільно блимати (1 раз/с). Після відпускання `DOOR_A` стартує знезараження, попередження знімається.
+
+   ```sh
+    [  687655 ms] [IDLE        ] REQ_A
+    [  687655 ms] [UNLOCKED_A  ] UNLOCK_A
+    [  688815 ms] [OPEN_A      ] DOOR_A_OPEN
+    [  708815 ms] [OPEN_A      ] WARN_DOOR_A_OPEN_20S
+    [  711145 ms] [OPEN_A      ] DOOR_A_CLOSE
+    [  711145 ms] [DECONTAM    ] LOCK_A
+    [  711145 ms] [DECONTAM    ] DECONTAM_START
+    [  716145 ms] [DECONTAM    ] DECONTAM_DONE
+   ```
 5. **Злам та скидання тривоги**:
    - У стані `IDLE` або `DECONTAM` затисніть `DOOR_A` або `DOOR_B` (при замкненому замку).
    - `ALARM` миттєво почне швидко блимати (5 разів/с), фіксується `ALARM_BREACH_DOOR_x` (злам других дверей чи їх зачинення також фіксуються в лозі).
    - Відпустіть `DOOR_x` і утримуйте `SERVICE` 3 с -> `SERVICE_RESET_NORMAL`, повернення в `IDLE` (якщо двері ще відчинені, зафіксується `RESET_REJECTED_DOOR_OPEN`).
+
+    ```sh
+    [  817592 ms] [ALARM_BREACH] WAKE_BY_DOOR_A
+    [  817592 ms] [ALARM_BREACH] ALARM_BREACH_DOOR_A
+    [  818016 ms] [ALARM_BREACH] DOOR_A_CLOSE
+    [  843606 ms] [ALARM_BREACH] ALARM_BREACH_DOOR_B
+    [  843976 ms] [ALARM_BREACH] DOOR_B_CLOSE
+    [  845106 ms] [ALARM_BREACH] ALARM_BREACH_DOOR_A
+    [  845476 ms] [ALARM_BREACH] DOOR_A_CLOSE
+    [  863246 ms] [IDLE        ] SERVICE_RESET_NORMAL
+    ```
 6. **Аварійне відкриття та повернення**:
    - Одночасно утримуйте `REQ_A` і `REQ_B` 2 с -> обидва світлодіоди `LOCK_A` та `LOCK_B` гаснуть, `ALARM` світиться постійно (`EMERGENCY_OPEN_ALL`); відчинення/зачинення дверей фіксуються в журналі.
    - Утримання `SERVICE` 3 с (при зачинених дверях) повертає систему в `IDLE`.
+
+    ```sh
+    [  928758 ms] [IDLE        ] WAKE_BY_REQ_B
+    [  928758 ms] [IDLE        ] REQ_B
+    [  928758 ms] [UNLOCKED_B  ] UNLOCK_B
+    [  930761 ms] [EMERGENCY   ] EMERGENCY_OPEN_ALL
+    [  951541 ms] [IDLE        ] SERVICE_RESET_NORMAL
+    ```
 7. **Глибокий сон (60 с) та пробудження**:
    - Залиште шлюз у `IDLE` з відпущеними кнопками на 60 с. У консоль виведеться `DEEP_SLEEP_ENTER`, `HEART` і решта LED згаснуть.
    - Коротко натисніть `REQ_A` — контролер прокинеться, першим записом у журналі буде `WAKE_BY_REQ_A`, після чого відкриються двері A. (Через порт `UART` (`/dev/ttyUSB*`) лог видно одразу; через нативний порт `USB` (`/dev/ttyACM*`) при перепідключенні хост може викликати `rst:0x15 (USB_UART_CHIP_RESET)`, але прошивка автоматично відтворить `WAKE_BY_REQ_A` / `REQ_A` / `UNLOCK_A` у консоль без дублювання в RTC-журналі та збереже двері A відімкненими.)
    - Повторно дочекайтесь сну і затисніть `DOOR_B` — першим записом буде `WAKE_BY_DOOR_B`, одразу активується тривога `ALARM_BREACH_DOOR_B` (також зберігається після `ESP_RST_USB`).
    - Коротке натискання `SERVICE` показує збережені журнал (до 32 подій) та лічильники.
+
+    ```sh
+   [       4 ms] [IDLE        ] BOOT_COLD
+    [   60008 ms] [IDLE        ] DEEP_SLEEP_ENTER
+    ESP-ROM:esp32s3-20210327
+    Build:Mar 27 2021
+    rst:0x5 (DSLEEP),boot:0x8 (SPI_FAST_FLASH_BOOT)
+    pro cpu reset by JTAG
+    SPIWP:0xee
+    mode:DIO, clock div:1
+    load:0x3fce2820,len:0x468
+    load:0x403c8700,len:0xa84
+    load:0x403cb700,len:0x2780
+    entry 0x403c8874
+    [   63390 ms] [IDLE        ] WAKE_BY_REQ_A
+    [   63390 ms] [IDLE        ] REQ_A
+    [   63390 ms] [UNLOCKED_A  ] UNLOCK_A
+    [   73393 ms] [IDLE        ] AUTO_LOCK_A_TIMEOUT
+    [  133393 ms] [IDLE        ] DEEP_SLEEP_ENTER
+    ESP-ROM:esp32s3-20210327
+    Build:Mar 27 2021
+    rst:0x5 (DSLEEP),boot:0x8 (SPI_FAST_FLASH_BOOT)
+    pro cpu reset by JTAG
+    SPIWP:0xee
+    mode:DIO, clock div:1
+    load:0x3fce2820,len:0x468
+    load:0x403c8700,len:0xa84
+    load:0x403cb700,len:0x2780
+    entry 0x403c8874
+    [  137356 ms] [ALARM_BREACH] WAKE_BY_DOOR_B
+    [  137356 ms] [ALARM_BREACH] ALARM_BREACH_DOOR_B
+    [  137549 ms] [ALARM_BREACH] DOOR_B_CLOSE
+    [  143379 ms] [IDLE        ] SERVICE_RESET_NORMAL
+    
+    ==================== AIRLOCK SERVICE REPORT ====================
+    State: IDLE | RTC time: 157939 ms (awake: 20587 ms)
+    Counters: cycles=0, alarms=1, sleeps=2
+    Heap: free=374728 B, min_free=370132 B
+    Stacks free (HWM): heart=1340/2048 B, fsm=2884/4096 B, log=1532/4096 B
+    Event log (11 entries, oldest -> newest):
+    [01]        4 ms : BOOT_COLD
+    [02]    60008 ms : DEEP_SLEEP_ENTER
+    [03]    63390 ms : WAKE_BY_REQ_A
+    [04]    63390 ms : REQ_A
+    [05]    63390 ms : UNLOCK_A
+    [06]    73393 ms : AUTO_LOCK_A_TIMEOUT
+    [07]   133393 ms : DEEP_SLEEP_ENTER
+    [08]   137356 ms : WAKE_BY_DOOR_B
+    [09]   137356 ms : ALARM_BREACH_DOOR_B
+    [10]   137549 ms : DOOR_B_CLOSE
+    [11]   143379 ms : SERVICE_RESET_NORMAL
+    ================================================================
+    ```
 8. **Перевірка `HEART`, пам'яті та стеків за 10 хв**:
    - Коротко натисніть `SERVICE` одразу після старту (`free`, `min_free`, `Stacks free (HWM)`).
    - Утримуйте активність без засинання або виміряйте період `HEART` секундоміром/логічним аналізатором протягом 10 хвилин.
    - Повторно натисніть `SERVICE`: значення `free` (і `min_free`) повинні залишатися незмінними, а в усіх задачах має бути достатній запас стеку (`HWM > 0`).
 
----
+    ```sh
+   [       4 ms] [IDLE        ] BOOT_COLD
 
-### Вивід serial monitor
-
-> **Шаблон формату (потрібно замінити фактичним логом з плати перед здачею)**: підключіть плату, виконайте `pio run -t upload && pio device monitor -b 115200` (або `-e esp32-s3-devkitc-1`), проведіть сценарії 1–8 вище та вставте сюди реальний вивід терміналу з виміряними значеннями `Heap` і `Stacks free (HWM)`. Нижче наведено точний формат рядків, які формує прошивка (`log_task`):
-
-```text
-[       4 ms] [IDLE        ] BOOT_COLD
-[    2140 ms] [IDLE        ] REQ_A
-[    2140 ms] [UNLOCKED_A  ] UNLOCK_A
-[    3420 ms] [OPEN_A      ] DOOR_A_OPEN
-[    5890 ms] [OPEN_A      ] DOOR_A_CLOSE
-[    5890 ms] [DECONTAM    ] LOCK_A
-[    5890 ms] [DECONTAM    ] DECONTAM_START
-[    7200 ms] [DECONTAM    ] REQ_B
-[   10890 ms] [DECONTAM    ] DECONTAM_DONE
-[   10890 ms] [UNLOCKED_B  ] UNLOCK_B
-
-==================== AIRLOCK SERVICE REPORT ====================
-State: IDLE | RTC time: <N> ms (awake: <N> ms)
-Counters: cycles=1, alarms=0, sleeps=0
-Heap: free=<N> B, min_free=<N> B
-Stacks free (HWM): heart=<N>/2048 B, fsm=<N>/4096 B, log=<N>/4096 B
-Event log (10 entries, oldest -> newest):
-  [01]        4 ms : BOOT_COLD
-  ...
-================================================================
-```
-
-
-
+    ==================== AIRLOCK SERVICE REPORT ====================
+    State: IDLE | RTC time: 4778 ms (awake: 4777 ms)
+    Counters: cycles=0, alarms=0, sleeps=0
+    Heap: free=374728 B, min_free=370132 B
+    Stacks free (HWM): heart=1340/2048 B, fsm=3124/4096 B, log=1532/4096 B
+    Event log (1 entries, oldest -> newest):
+    [01]        4 ms : BOOT_COLD
+    ================================================================
+    
+    [   51638 ms] [IDLE        ] REQ_A
+    ...
+    ~ 10m of activity
+    ...
+    [  620718 ms] [DECONTAM    ] DECONTAM_DONE
+    
+    ==================== AIRLOCK SERVICE REPORT ====================
+    State: IDLE | RTC time: 624348 ms (awake: 624347 ms)
+    Counters: cycles=20, alarms=0, sleeps=0
+    Heap: free=374728 B, min_free=370132 B
+    Stacks free (HWM): heart=1340/2048 B, fsm=2884/4096 B, log=1532/4096 B
+    Event log (32 entries, oldest -> newest):
+    [01]   564988 ms : DOOR_B_CLOSE
+    [02]   564988 ms : LOCK_B
+    [03]   564988 ms : DECONTAM_START
+    [04]   569988 ms : DECONTAM_DONE
+    [05]   578378 ms : REQ_B
+    [06]   578378 ms : UNLOCK_B
+    [07]   580158 ms : DOOR_B_OPEN
+    [08]   580358 ms : DOOR_B_CLOSE
+    [09]   580358 ms : LOCK_B
+    [10]   580358 ms : DECONTAM_START
+    [11]   585358 ms : DECONTAM_DONE
+    [12]   594158 ms : REQ_B
+    [13]   594158 ms : UNLOCK_B
+    [14]   595028 ms : DOOR_B_OPEN
+    [15]   595178 ms : DOOR_B_CLOSE
+    [16]   595178 ms : LOCK_B
+    [17]   595178 ms : DECONTAM_START
+    [18]   600178 ms : DECONTAM_DONE
+    [19]   607248 ms : REQ_A
+    [20]   607248 ms : UNLOCK_A
+    [21]   607768 ms : DOOR_A_OPEN
+    [22]   607888 ms : DOOR_A_CLOSE
+    [23]   607888 ms : LOCK_A
+    [24]   607888 ms : DECONTAM_START
+    [25]   612888 ms : DECONTAM_DONE
+    [26]   614848 ms : REQ_B
+    [27]   614848 ms : UNLOCK_B
+    [28]   615648 ms : DOOR_B_OPEN
+    [29]   615718 ms : DOOR_B_CLOSE
+    [30]   615718 ms : LOCK_B
+    [31]   615718 ms : DECONTAM_START
+    [32]   620718 ms : DECONTAM_DONE
+    ================================================================
+    ```
