@@ -80,7 +80,7 @@ Source: https://github.com/ValeriiaOmelchenko/emb_28/blob/main/6.mini/Task.md
 
 ## Виконання
 
-![](../assembly.jpeg)
+![](assembly.jpeg)
 
 ### Конфігурація плати та збірки
 
