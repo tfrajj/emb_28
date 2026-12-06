@@ -5,7 +5,7 @@
     #define MONITOR_SPEED 115200
 #endif
 
-constexpr uint8_t LED_PINS[] =          {1,     41,     38  }; // LED pins.
+constexpr uint8_t LED_PINS[] =          {4,     5,      6}; // LED pins.
 constexpr uint16_t LED_INTERVALS_MS[] = {200,   500,    1000}; // Toggle intervals.
 
 constexpr size_t LED_COUNT = std::size(LED_PINS); // Number of LEDs.
